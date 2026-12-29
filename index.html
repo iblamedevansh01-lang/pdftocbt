@@ -455,6 +455,10 @@
     };
 
     let chartInstances = [];
+    let activeParseController = null;
+    let parseElapsedTimer = null;
+    let parseStartedAt = 0;
+    let parseAbortMode = '';
 
     // =========================================================================
     // 3. UTILITIES: ESCAPE, TOAST, MODAL, CLIPBOARD, KATEX, SHAREABLE LINK
@@ -1608,87 +1612,323 @@
     }
 
     // Native Gemini REST API call + automatic Vertex Express fallback for AQ.* keys
-    async function callGeminiEndpoint(payload, apiKey, url, maxRetries = 1) {
-      let delay = 1000;
-      for (let attempt = 0; attempt <= maxRetries; attempt++) {
-        const res = await fetch(url, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload)
-        });
-        if (res.ok) return res.json();
-        if (res.status === 429 && attempt < maxRetries) {
-          await new Promise(r => setTimeout(r, delay));
-          delay *= 2;
-          continue;
-        }
-        const errText = await res.text().catch(() => '');
-        const err = new Error(`HTTP ${res.status}: ${errText.slice(0, 180)}`);
-        err.status = res.status;
-        throw err;
+    function startParseTimer() {
+      stopParseTimer();
+      parseStartedAt = Date.now();
+      parseElapsedTimer = setInterval(() => {
+        const elapsed = Math.max(0, Math.round((Date.now() - parseStartedAt) / 1000));
+        const el = document.getElementById('parse-elapsed-text');
+        if (el) el.textContent = `Elapsed: ${elapsed}s`;
+        const tip = document.getElementById('parse-slow-tip');
+        if (tip && elapsed >= 12) tip.classList.remove('hidden');
+      }, 1000);
+    }
+
+    function stopParseTimer() {
+      if (parseElapsedTimer) {
+        clearInterval(parseElapsedTimer);
+        parseElapsedTimer = null;
       }
     }
 
-    async function callGeminiSmart(payload, apiKey) {
+    function updateParseProgressUI(stage, percent) {
+      if (stage !== undefined) state.parsingProgress.stage = stage;
+      if (percent !== undefined) state.parsingProgress.percent = percent;
+      const stageEl = document.getElementById('parse-stage-text');
+      const barEl = document.getElementById('parse-progress-bar');
+      const pctEl = document.getElementById('parse-percent-text');
+      if (stageEl && stage !== undefined) stageEl.textContent = stage;
+      if (barEl && percent !== undefined) barEl.style.width = `${Math.max(5, percent)}%`;
+      if (pctEl && percent !== undefined) pctEl.textContent = `${Math.round(percent)}%`;
+    }
+
+    function cancelActiveParse(mode = 'back') {
+      parseAbortMode = mode;
+      stopParseTimer();
+      if (activeParseController) {
+        try { activeParseController.abort(); } catch (e) {}
+      } else {
+        // Fallback if cancelled before fetch started
+        if (mode === 'local') {
+          finishLocalParse(
+            state.draft.rawQuestionText,
+            state.draft.rawAnswerKeyText,
+            state.draft.preset,
+            'Switched to Smart Local Parser — please verify answers and LaTeX in Step 4.'
+          );
+        } else {
+          state.parsingProgress.active = false;
+          state.wizardStep = 2;
+          render();
+        }
+      }
+    }
+
+    // Downscale page images before sending to Gemini so mobile 4G uploads stay fast
+    // (keeps full-resolution pdfPagesData untouched for crisp diagram cropping in Step 4)
+    function downscaleDataUrlForAi(dataUrl, maxWidth = 1100, quality = 0.65) {
+      return new Promise((resolve) => {
+        if (!dataUrl || typeof dataUrl !== 'string' || !dataUrl.startsWith('data:image/')) {
+          resolve(dataUrl);
+          return;
+        }
+        const img = new Image();
+        img.onerror = () => resolve(dataUrl);
+        img.onload = () => {
+          const longest = Math.max(img.width, img.height);
+          if (longest <= maxWidth) {
+            resolve(dataUrl);
+            return;
+          }
+          const ratio = maxWidth / longest;
+          const canvas = document.createElement('canvas');
+          canvas.width = Math.max(1, Math.round(img.width * ratio));
+          canvas.height = Math.max(1, Math.round(img.height * ratio));
+          const ctx = canvas.getContext('2d');
+          ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+          resolve(canvas.toDataURL('image/jpeg', quality));
+        };
+        img.src = dataUrl;
+      });
+    }
+
+    // Safely parse JSON arrays returned by Gemini, salvaging complete items if output truncated
+    function safeParseQuestionsJson(rawText) {
+      const cleaned = String(rawText || '')
+        .replace(/^```(?:json)?\s*/i, '')
+        .replace(/```\s*$/, '')
+        .trim();
+      if (!cleaned) throw new Error('Empty response from Gemini AI.');
+
+      try {
+        const direct = JSON.parse(cleaned);
+        if (Array.isArray(direct)) return direct;
+        if (direct && Array.isArray(direct.questions)) return direct.questions;
+      } catch (e) {}
+
+      const arrStart = cleaned.indexOf('[');
+      if (arrStart >= 0) {
+        const sub = cleaned.slice(arrStart);
+        let depth = 0;
+        let inStr = false;
+        let escaped = false;
+        let lastObjEnd = -1;
+        for (let i = 0; i < sub.length; i++) {
+          const ch = sub[i];
+          if (inStr) {
+            if (escaped) escaped = false;
+            else if (ch === '\\') escaped = true;
+            else if (ch === '"') inStr = false;
+          } else {
+            if (ch === '"') inStr = true;
+            else if (ch === '{') depth++;
+            else if (ch === '}') {
+              depth--;
+              if (depth === 0) lastObjEnd = i;
+            }
+          }
+        }
+        if (lastObjEnd > 0) {
+          const salvaged = JSON.parse(sub.slice(0, lastObjEnd + 1) + ']');
+          if (Array.isArray(salvaged) && salvaged.length > 0) return salvaged;
+        }
+      }
+      throw new Error('Could not parse JSON returned by Gemini AI.');
+    }
+
+    async function callGeminiEndpoint(payload, url, { timeoutMs = 45000, signal = null, maxRetries = 0 } = {}) {
+      let delay = 1000;
+      for (let attempt = 0; attempt <= maxRetries; attempt++) {
+        const localCtrl = new AbortController();
+        let timedOut = false;
+        const onOuterAbort = () => localCtrl.abort();
+        if (signal) {
+          if (signal.aborted) {
+            const cErr = new Error('Cancelled by user.');
+            cErr.isCancelled = true;
+            throw cErr;
+          }
+          signal.addEventListener('abort', onOuterAbort, { once: true });
+        }
+        const timer = setTimeout(() => {
+          timedOut = true;
+          localCtrl.abort();
+        }, timeoutMs);
+
+        try {
+          const res = await fetch(url, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+            signal: localCtrl.signal
+          });
+          if (res.ok) return await res.json();
+          if ((res.status === 429 || res.status === 503) && attempt < maxRetries) {
+            await new Promise((resolve, reject) => {
+              const t = setTimeout(resolve, delay);
+              if (signal) {
+                signal.addEventListener('abort', () => {
+                  clearTimeout(t);
+                  const cErr = new Error('Cancelled by user.');
+                  cErr.isCancelled = true;
+                  reject(cErr);
+                }, { once: true });
+              }
+            });
+            delay *= 2;
+            continue;
+          }
+          const errText = await res.text().catch(() => '');
+          let cleanMsg = errText.slice(0, 200);
+          try {
+            const errJson = JSON.parse(errText);
+            if (errJson?.error?.message) cleanMsg = errJson.error.message.slice(0, 220);
+          } catch (e) {}
+          const err = new Error(`HTTP ${res.status}: ${cleanMsg}`);
+          err.status = res.status;
+          throw err;
+        } catch (err) {
+          if (signal?.aborted || err.isCancelled) {
+            const cErr = new Error('Cancelled by user.');
+            cErr.isCancelled = true;
+            throw cErr;
+          }
+          if (timedOut) {
+            const tErr = new Error(`Timed out after ${Math.round(timeoutMs / 1000)}s`);
+            tErr.isTimeout = true;
+            throw tErr;
+          }
+          throw err;
+        } finally {
+          clearTimeout(timer);
+          if (signal) signal.removeEventListener('abort', onOuterAbort);
+        }
+      }
+    }
+
+    async function callGeminiSmart(payload, apiKey, { timeoutMs = 45000, signal = null, onStatus = null } = {}) {
       const trimmedKey = (apiKey || '').trim();
       const keyParam = trimmedKey ? `?key=${encodeURIComponent(trimmedKey)}` : '';
-      const attempts = [];
 
-      // 1) Native Google AI Studio / Gemini Developer API (supports both AIza and new AQ. keys)
+      // Current active fast models (avoids shut-down gemini-2.0-flash and deprecated gemini-2.5-flash)
       const studioModels = trimmedKey
-        ? ['gemini-2.5-flash', 'gemini-2.0-flash', 'gemini-2.5-flash-lite']
-        : ['gemini-2.5-flash-preview-09-2025', 'gemini-2.5-flash'];
-      for (const m of studioModels) {
-        attempts.push({
-          label: `Gemini API (${m})`,
-          url: `https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent${keyParam}`
-        });
-      }
+        ? ['gemini-3.5-flash-lite', 'gemini-3.8-flash', 'gemini-3.6-flash', 'gemini-2.5-flash-lite']
+        : ['gemini-3.5-flash-lite', 'gemini-3.8-flash', 'gemini-2.5-flash-lite'];
 
-      // 2) Vertex AI Express Mode fallback (specifically useful if an AQ. key is scoped to Vertex AI)
-      if (trimmedKey.startsWith('AQ.')) {
-        for (const m of ['gemini-2.5-flash', 'gemini-2.0-flash-001']) {
-          attempts.push({
+      const studioAttempts = studioModels.map(m => ({
+        label: `Gemini API (${m})`,
+        url: `https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent${keyParam}`
+      }));
+
+      const vertexAttempts = trimmedKey.startsWith('AQ.')
+        ? ['gemini-3.5-flash-lite', 'gemini-3.8-flash', 'gemini-2.5-flash-lite'].map(m => ({
             label: `Vertex Express (${m})`,
             url: `https://aiplatform.googleapis.com/v1beta1/publishers/google/models/${m}:generateContent${keyParam}`
-          });
+          }))
+        : [];
+
+      const runGroup = async (group) => {
+        let lastErr = null;
+        let sawAuthErr = false;
+        let sawNetworkErr = false;
+
+        for (let i = 0; i < group.length; i++) {
+          const ep = group[i];
+          if (typeof onStatus === 'function') {
+            onStatus(`Contacting ${ep.label}... (${i + 1}/${group.length})`);
+          }
+          try {
+            const data = await callGeminiEndpoint(payload, ep.url, { timeoutMs, signal, maxRetries: 0 });
+            return { ok: true, data, endpointLabel: ep.label };
+          } catch (err) {
+            if (err.isCancelled) throw err;
+            lastErr = err;
+
+            // If strict responseSchema caused a 400 INVALID_ARGUMENT, retry once with plain JSON mime type
+            if (err.status === 400 && payload?.generationConfig?.responseSchema) {
+              try {
+                if (typeof onStatus === 'function') {
+                  onStatus(`Retrying ${ep.label} with simplified JSON mode...`);
+                }
+                const simplified = {
+                  ...payload,
+                  generationConfig: { responseMimeType: 'application/json' }
+                };
+                const data = await callGeminiEndpoint(simplified, ep.url, { timeoutMs, signal, maxRetries: 0 });
+                return { ok: true, data, endpointLabel: ep.label };
+              } catch (err2) {
+                if (err2.isCancelled) throw err2;
+                lastErr = err2;
+              }
+            }
+
+            if (err.status === 401 || err.status === 403) {
+              sawAuthErr = true;
+              break; // Don't waste time retrying the same rejected key on more models at this host
+            }
+            if (err instanceof TypeError) {
+              sawNetworkErr = true;
+              break; // Offline / CORS / blocked request
+            }
+            // On 404, 429, 503, or timeout: immediately move on to the next model
+          }
         }
+        return { ok: false, lastErr, sawAuthErr, sawNetworkErr };
+      };
+
+      const studioRes = await runGroup(studioAttempts);
+      if (studioRes.ok) return { data: studioRes.data, endpointLabel: studioRes.endpointLabel };
+
+      // Only try Vertex Express when an AQ. key returned 401/403 on the native Studio endpoint
+      if (studioRes.sawAuthErr && vertexAttempts.length > 0) {
+        if (typeof onStatus === 'function') {
+          onStatus('Trying Vertex Express endpoint for your AQ. key...');
+        }
+        const vertexRes = await runGroup(vertexAttempts);
+        if (vertexRes.ok) return { data: vertexRes.data, endpointLabel: vertexRes.endpointLabel };
+        throw vertexRes.lastErr || studioRes.lastErr || new Error('Unable to reach Gemini API.');
       }
 
-      let lastErr = null;
-      for (const ep of attempts) {
-        try {
-          const data = await callGeminiEndpoint(payload, trimmedKey, ep.url, 1);
-          return { data, endpointLabel: ep.label };
-        } catch (err) {
-          lastErr = err;
-          // If unauthorized on native Gemini with an AQ. key, continue loop so Vertex Express gets tried!
-          if (err.status === 404) continue;
-          if ((err.status === 401 || err.status === 403) && !trimmedKey.startsWith('AQ.')) break;
-        }
-      }
-      throw lastErr || new Error('Unable to reach Gemini API.');
+      throw studioRes.lastErr || new Error('Unable to reach Gemini API.');
     }
 
     async function verifyGeminiKey() {
       const key = (state.draft.customApiKey || '').trim();
+      if (!key) {
+        state.keyTestStatus = { loading: false, ok: false, msg: 'Please enter a Gemini API key first.' };
+        render();
+        return;
+      }
       state.keyTestStatus = { loading: true, ok: null, msg: 'Testing key...' };
       render();
       try {
         const res = await callGeminiSmart({
           contents: [{ role: 'user', parts: [{ text: 'Reply with OK' }] }]
-        }, key);
+        }, key, {
+          timeoutMs: 12000,
+          onStatus: (msg) => {
+            state.keyTestStatus = { loading: true, ok: null, msg };
+            const el = document.getElementById('gemini-key-test-msg');
+            if (el) el.textContent = msg;
+          }
+        });
         const reply = res.data?.candidates?.[0]?.content?.parts?.[0]?.text || 'OK';
         state.keyTestStatus = { loading: false, ok: true, msg: `Connected via ${res.endpointLabel} (${reply.trim().slice(0, 12)})` };
         showToast('Gemini API key verified!', 'success');
       } catch (err) {
-        state.keyTestStatus = { loading: false, ok: false, msg: `Key check failed: ${err.message}. Smart Local fallback will still work.` };
+        state.keyTestStatus = {
+          loading: false,
+          ok: false,
+          msg: `Key check failed: ${err.message}. If restricted in Google Cloud Console, allow ${window.location.origin}/* — or switch to Smart Local.`
+        };
         showToast('Gemini key check failed — check details below.', 'warning');
       }
       render();
     }
 
     function finishLocalParse(rawQuestionText, rawAnswerKeyText, preset, fallbackNotice = '') {
+      stopParseTimer();
+      activeParseController = null;
       const { questions, matchedCount } = parseQuestionsLocally(rawQuestionText, rawAnswerKeyText, preset);
       if (!questions.length) {
         const hasPages = state.draft.pdfPagesData.length > 0;
@@ -1748,28 +1988,28 @@
         return;
       }
 
+      parseAbortMode = '';
       state.wizardStep = 3;
       state.parsingProgress = { active: true, stage: 'Reading PDF & preparing content...', percent: 25, error: '', fallbackNotice: '' };
       render();
+      startParseTimer();
 
       if (parseMode === 'local') {
-        await new Promise(r => setTimeout(r, 200));
-        state.parsingProgress = { active: true, stage: 'Matching Answer Key & detecting subjects/options...', percent: 70, error: '', fallbackNotice: '' };
-        render();
-        await new Promise(r => setTimeout(r, 200));
+        await new Promise(r => setTimeout(r, 150));
+        updateParseProgressUI('Matching Answer Key & detecting subjects/options...', 70);
+        await new Promise(r => setTimeout(r, 150));
         finishLocalParse(rawQuestionText, rawAnswerKeyText, preset);
         return;
       }
 
       try {
-        await new Promise(r => setTimeout(r, 150));
-        state.parsingProgress = { active: true, stage: 'Analyzing Question Paper & Answer Key with Gemini AI...', percent: 48, error: '', fallbackNotice: '' };
-        render();
+        activeParseController = new AbortController();
+        updateParseProgressUI('Optimizing PDF text & images for fast upload...', 42);
 
         const systemPrompt = `You are an expert Indian competitive exam (${preset}) parser. Convert the provided question paper and answer key into structured JSON questions for an NTA CBT exam simulator.
 Rules:
 - Use clean LaTeX wrapped in $...$ for all math/physics/chemistry formulas.
-- Extract: questionNumber (integer), subject (e.g. Physics, Chemistry, Mathematics, Biology, General Test), type ("MCQ" or "NUMERICAL"), questionText, options (object with keys A, B, C, D for MCQ, or null for NUMERICAL), correctAnswer (single uppercase letter A-D for MCQ, or numeric string for NUMERICAL, or BONUS/DROP), pageNumber (1-indexed integer), hasDiagram (boolean), and concise explanation.
+- Extract: questionNumber (integer), subject (e.g. Physics, Chemistry, Mathematics, Biology, General Test), type ("MCQ" or "NUMERICAL"), questionText, options (object with keys A, B, C, D for MCQ, or null for NUMERICAL), correctAnswer (single uppercase letter A-D for MCQ, or numeric string for NUMERICAL, or BONUS/DROP), pageNumber (1-indexed integer), hasDiagram (boolean), and concise 1-sentence explanation.
 - ${includesAnswerKey
   ? 'The Answer Key is INCLUDED inside the Question Paper PDF/text itself (check inline answers, highlighted options, or an answer table near the end of the paper). Match every question carefully.'
   : 'Match each question accurately with the separately supplied Answer Key (text, PDF pages, or Answer Key image).'}
@@ -1787,51 +2027,64 @@ Rules:
           }
         ];
 
-        // Attach Question Paper page images (if Answer Key is inside QP, include the last pages too!)
+        // Smart image attachment: avoids uploading multi-MB page JPEGs over mobile 4G when PDF text is already selectable
+        const cleanQpTextLen = (rawQuestionText || '').replace(/---\s*PAGE\s+\d+\s*---/gi, '').trim().length;
         let sampleImages = [];
-        if (includesAnswerKey && pdfPagesData.length > 5) {
-          const picked = [...pdfPagesData.slice(0, 3), ...pdfPagesData.slice(-2)];
-          const seen = new Set();
-          sampleImages = picked.filter(p => {
-            if (seen.has(p.pageNum)) return false;
-            seen.add(p.pageNum);
-            return true;
-          });
-        } else {
-          sampleImages = pdfPagesData.slice(0, 4);
+        if (cleanQpTextLen < 400) {
+          // Scanned / image-based Question Paper
+          if (includesAnswerKey && pdfPagesData.length > 4) {
+            const picked = [...pdfPagesData.slice(0, 2), ...pdfPagesData.slice(-2)];
+            const seen = new Set();
+            sampleImages = picked.filter(p => (seen.has(p.pageNum) ? false : (seen.add(p.pageNum), true)));
+          } else {
+            sampleImages = pdfPagesData.slice(0, 4);
+          }
+        } else if (includesAnswerKey && pdfPagesData.length > 0) {
+          // Selectable-text QP with embedded answer key: send just the last 2 pages to catch image-based key tables
+          sampleImages = pdfPagesData.slice(-2);
         }
+
         if (sampleImages.length > 0) {
           parts.push({ text: 'QUESTION PAPER PAGE IMAGE(S):' });
           for (const p of sampleImages) {
-            const base64 = p.dataUrl.split(',')[1];
+            const slimUrl = await downscaleDataUrlForAi(p.dataUrl, 1080, 0.62);
+            const base64 = slimUrl.split(',')[1];
             if (base64) {
               parts.push({ inlineData: { mimeType: 'image/jpeg', data: base64 } });
             }
           }
         }
 
-        // Attach separate Answer Key image (if uploaded)
-        if (answerKeyImageData && answerKeyImageData.dataUrl) {
-          const akBase64 = answerKeyImageData.dataUrl.split(',')[1];
+        // Attach separate Answer Key image only when "No, separate answer key" is active
+        if (!includesAnswerKey && answerKeyImageData && answerKeyImageData.dataUrl) {
+          const slimAkUrl = await downscaleDataUrlForAi(answerKeyImageData.dataUrl, 1280, 0.72);
+          const akBase64 = slimAkUrl.split(',')[1];
           if (akBase64) {
             parts.push({ text: 'SEPARATE ANSWER KEY IMAGE (read every question number and correct answer carefully):' });
-            parts.push({ inlineData: { mimeType: answerKeyImageData.mimeType || 'image/jpeg', data: akBase64 } });
+            parts.push({ inlineData: { mimeType: 'image/jpeg', data: akBase64 } });
           }
         }
 
-        // Attach separate Answer Key PDF page images (if uploaded)
-        if (Array.isArray(answerKeyPdfPagesData) && answerKeyPdfPagesData.length > 0) {
+        // Attach separate Answer Key PDF page images if the key PDF has little/no text
+        const akKeyCount = Object.keys(parseAnswerKeyMap(rawAnswerKeyText)).length;
+        if (!includesAnswerKey && Array.isArray(answerKeyPdfPagesData) && answerKeyPdfPagesData.length > 0 && akKeyCount < 3) {
           parts.push({ text: 'SEPARATE ANSWER KEY PDF PAGE IMAGE(S) (read every question number and correct answer carefully):' });
           for (const p of answerKeyPdfPagesData.slice(0, 3)) {
-            const akPdfBase64 = p.dataUrl.split(',')[1];
+            const slimAkPdfUrl = await downscaleDataUrlForAi(p.dataUrl, 1150, 0.68);
+            const akPdfBase64 = slimAkPdfUrl.split(',')[1];
             if (akPdfBase64) {
               parts.push({ inlineData: { mimeType: 'image/jpeg', data: akPdfBase64 } });
             }
           }
         }
 
-        state.parsingProgress = { active: true, stage: 'Extracting questions, options & LaTeX equations with Gemini AI...', percent: 74, error: '', fallbackNotice: '' };
-        render();
+        if (activeParseController.signal.aborted) {
+          const cErr = new Error('Cancelled by user.');
+          cErr.isCancelled = true;
+          throw cErr;
+        }
+
+        updateParseProgressUI('Sending to Gemini AI for question & LaTeX extraction...', 68);
 
         const payload = {
           contents: [{ role: 'user', parts }],
@@ -1868,15 +2121,16 @@ Rules:
           }
         };
 
-        const { data: result, endpointLabel } = await callGeminiSmart(payload, customApiKey);
+        const { data: result, endpointLabel } = await callGeminiSmart(payload, customApiKey, {
+          timeoutMs: 45000,
+          signal: activeParseController.signal,
+          onStatus: (msg) => updateParseProgressUI(msg, 74)
+        });
+
         const rawText = result?.candidates?.[0]?.content?.parts?.[0]?.text || '';
-        const cleanedJson = rawText.replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/, '').trim();
-        if (!cleanedJson) throw new Error('Empty response from Gemini AI.');
+        updateParseProgressUI('Validating structure & matching Answer Key...', 92);
 
-        state.parsingProgress = { active: true, stage: 'Validating structure & matching Answer Key...', percent: 94, error: '', fallbackNotice: '' };
-        render();
-
-        const parsed = JSON.parse(cleanedJson);
+        const parsed = safeParseQuestionsJson(rawText);
         if (!Array.isArray(parsed) || parsed.length === 0) {
           throw new Error('No questions could be extracted by AI.');
         }
@@ -1907,6 +2161,8 @@ Rules:
           };
         });
 
+        stopParseTimer();
+        activeParseController = null;
         state.draft.parsedBy = endpointLabel;
         state.draft.matchedKeyCount = Object.keys(keyMap).length;
         state.editingQuestionIdx = 0;
@@ -1915,8 +2171,30 @@ Rules:
         showToast(`Extracted ${state.draft.parsedQuestions.length} questions using ${endpointLabel}!`, 'success');
         render();
       } catch (err) {
+        stopParseTimer();
+        activeParseController = null;
+
+        if (err.isCancelled || parseAbortMode) {
+          const mode = parseAbortMode;
+          parseAbortMode = '';
+          if (mode === 'local') {
+            finishLocalParse(
+              rawQuestionText,
+              rawAnswerKeyText,
+              preset,
+              'Switched to Smart Local Parser — please verify answers and LaTeX in Step 4.'
+            );
+          } else {
+            state.parsingProgress = { active: false, stage: '', percent: 0, error: '', fallbackNotice: '' };
+            state.wizardStep = 2;
+            showToast('Parsing cancelled.', 'info');
+            render();
+          }
+          return;
+        }
+
         console.warn('Gemini AI unavailable, falling back to Smart Local Parser:', err.message);
-        const imageNote = answerKeyImageData && !rawAnswerKeyText.trim()
+        const imageNote = !includesAnswerKey && answerKeyImageData && !rawAnswerKeyText.trim()
           ? ' Note: the local parser cannot OCR an Answer Key image — please double-check answers in Step 4 or verify your Gemini key.'
           : '';
         const notice = `Gemini AI could not parse (${err.message}), so your paper was automatically parsed with the Smart Local Parser instead.${imageNote}`;
@@ -2858,7 +3136,7 @@ Rules:
                   </button>
                 </div>
                 ${kt.msg ? `
-                  <div class="mt-2 text-[11px] font-semibold ${kt.ok ? 'text-emerald-700' : kt.ok === false ? 'text-amber-700' : 'text-slate-600'}">${escapeHtml(kt.msg)}</div>
+                  <div id="gemini-key-test-msg" class="mt-2 text-[11px] font-semibold ${kt.ok ? 'text-emerald-700' : kt.ok === false ? 'text-amber-700' : 'text-slate-600'}">${escapeHtml(kt.msg)}</div>
                 ` : ''}
               </div>
             ` : `
@@ -2893,11 +3171,22 @@ Rules:
             ` : `
               <div class="w-16 h-16 mx-auto mb-5 rounded-full border-4 border-blue-100 border-t-blue-700 animate-spin"></div>
               <h2 class="text-xl font-bold text-slate-900 mb-2">Converting PDF to CBT Format...</h2>
-              <p class="text-sm text-slate-500 mb-5">${escapeHtml(pp.stage || 'Preparing questions...')}</p>
+              <p id="parse-stage-text" class="text-sm text-slate-500 mb-5">${escapeHtml(pp.stage || 'Preparing questions...')}</p>
               <div class="w-full h-3 bg-slate-200 rounded-full overflow-hidden">
-                <div class="h-full bg-gradient-to-r from-blue-600 to-indigo-600 transition-all duration-300" style="width:${Math.max(5, pp.percent || 10)}%"></div>
+                <div id="parse-progress-bar" class="h-full bg-gradient-to-r from-blue-600 to-indigo-600 transition-all duration-300" style="width:${Math.max(5, pp.percent || 10)}%"></div>
               </div>
-              <div class="text-xs font-mono font-bold text-slate-500 mt-2">${Math.round(pp.percent || 0)}%</div>
+              <div class="flex items-center justify-center gap-3 text-xs font-mono font-bold text-slate-500 mt-2">
+                <span id="parse-percent-text">${Math.round(pp.percent || 0)}%</span>
+                <span>•</span>
+                <span id="parse-elapsed-text">Elapsed: 0s</span>
+              </div>
+              <p id="parse-slow-tip" class="hidden mt-3 text-[11px] text-amber-700 bg-amber-50 border border-amber-200 rounded-xl px-3 py-2">
+                Taking longer than usual (large PDF or slower mobile connection). It will auto-timeout &amp; fall back, or you can switch instantly below.
+              </p>
+              <div class="mt-6 flex flex-wrap justify-center gap-2.5">
+                <button type="button" id="cancel-ai-use-local-btn" class="px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold">Use Smart Local Now</button>
+                <button type="button" id="cancel-ai-back-btn" class="px-4 py-2 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold">Cancel / Back</button>
+              </div>
             `}
           </div>
         `;
@@ -3768,6 +4057,8 @@ Rules:
       });
 
       // Wizard Step 3
+      document.getElementById('cancel-ai-use-local-btn')?.addEventListener('click', () => cancelActiveParse('local'));
+      document.getElementById('cancel-ai-back-btn')?.addEventListener('click', () => cancelActiveParse('back'));
       document.getElementById('wiz-retry-back')?.addEventListener('click', () => { state.wizardStep = 2; render(); });
       document.getElementById('go-manual-step4')?.addEventListener('click', () => {
         if (!state.draft.parsedQuestions.length) {
